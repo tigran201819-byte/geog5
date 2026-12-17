@@ -1,0 +1,102 @@
+name: Build Geode 120Hz From Source
+
+on:
+  workflow_dispatch:
+    inputs:
+      geode_ref:
+        description: "geode-sdk/ios-launcher branch or tag"
+        type: string
+        default: main
+      create_release:
+        description: "Publish built IPA to GitHub Releases (tag: source-120hz)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-source:
+    name: Build Geode iOS Launcher From Source
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clone geode-sdk/ios-launcher
+        run: |
+          git clone --recurse-submodules --depth=1 --branch "${{ inputs.geode_ref }}" \
+            https://github.com/geode-sdk/ios-launcher.git upstream-launcher
+
+      - name: Apply 120Hz & LiveContainer source patches
+        env:
+          GD_IPA_URL: ${{ secrets.GD_IPA_URL }}
+        run: |
+          python3 scripts/patch_source.py \
+            --repo upstream-launcher \
+            --cahighfps-src tweaks/CAHighFPS/CAHighFPS.m \
+            --gd-ipa-url "$GD_IPA_URL"
+
+          UPSTREAM_SHA=$(git -C upstream-launcher rev-parse --short HEAD)
+          sed -i "s|__COMMIT_HASH__|${UPSTREAM_SHA}|" upstream-launcher/src/main.m
+
+      - name: Install Theos & iOS Toolchain
+        run: |
+          export THEOS=$(mktemp -d "${RUNNER_TEMP}/theos.XXXXX")
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          ARCH=$(uname -m)
+
+          git clone --recursive --depth=1 https://github.com/theos/theos.git "$THEOS"
+          curl -sL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-${ARCH}.tar.xz" | tar -xJ -C "$THEOS/toolchain/"
+
+          if [[ ! -x "$THEOS/toolchain/linux/iphone/bin/clang" ]]; then
+            echo "Toolchain installation failed"
+            exit 1
+          fi
+
+          "$THEOS/bin/install-sdk" iPhoneOS16.5
+
+      - name: Build IPA with Theos
+        run: |
+          cd upstream-launcher
+          make package FINALPACKAGE=1 STRIP=0
+          cd ..
+          mkdir -p dist
+          BUILT_IPA=$(find upstream-launcher/packages -name "*.ipa" -type f | head -n 1)
+          if [[ -z "$BUILT_IPA" ]]; then
+            echo "No IPA built in upstream-launcher/packages"
+            exit 1
+          fi
+          cp "$BUILT_IPA" dist/Geode-120Hz-FromSource.ipa
+          cp upstream-launcher/TuliphookJIT.js dist/TuliphookJIT.js
+
+      - name: Verify built IPA
+        run: |
+          python3 scripts/verify_ipa.py dist/Geode-120Hz-FromSource.ipa --skip-fix-dylib
+
+      - name: Upload GitHub Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Geode-120Hz-FromSource
+          path: |
+            dist/Geode-120Hz-FromSource.ipa
+            dist/TuliphookJIT.js
+
+      - name: Publish GitHub Release
+        if: inputs.create_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view source-120hz >/dev/null 2>&1; then
+            gh release upload source-120hz \
+              dist/Geode-120Hz-FromSource.ipa \
+              dist/TuliphookJIT.js \
+              --clobber
+          else
+            gh release create source-120hz \
+              dist/Geode-120Hz-FromSource.ipa \
+              dist/TuliphookJIT.js \
+              --title "Geode 120Hz Source Build" \
+              --notes "Built from geode-sdk/ios-launcher (${{ inputs.geode_ref }}) with 120Hz + LiveContainer patches."
+          fi

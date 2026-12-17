@@ -1,0 +1,162 @@
+name: Build Geode 120Hz IPA
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      geode_channel:
+        description: "Official Geode Launcher release channel"
+        type: choice
+        default: nightly
+        options:
+          - nightly
+          - latest
+      triple_buffering:
+        description: "Enable CAMetalLayer triple buffering (recommended for stable 120Hz)"
+        type: boolean
+        default: true
+      create_release:
+        description: "Publish IPA and TuliphookJIT.js to GitHub Releases"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Patched Geode 120Hz IPA
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download latest official Geode iOS Launcher IPA & TuliphookJIT.js
+        env:
+          CHANNEL: ${{ inputs.geode_channel || 'nightly' }}
+        run: |
+          mkdir -p build dist
+          python3 - <<'PY'
+          import os, re, urllib.request
+
+          channel = os.environ.get("CHANNEL", "nightly")
+          if channel == "latest":
+              req = urllib.request.Request(
+                  "https://github.com/geode-sdk/ios-launcher/releases/latest",
+                  headers={"User-Agent": "geode-120hz-builder"},
+              )
+              with urllib.request.urlopen(req) as resp:
+                  final_url = resp.geturl()
+              tag = final_url.rstrip("/").split("/")[-1]
+          else:
+              tag = "nightly"
+
+          assets_url = f"https://github.com/geode-sdk/ios-launcher/releases/expanded_assets/{tag}"
+          html = urllib.request.urlopen(
+              urllib.request.Request(assets_url, headers={"User-Agent": "geode-120hz-builder"})
+          ).read().decode("utf-8", errors="replace")
+
+          m = re.search(r'href="(/geode-sdk/ios-launcher/releases/download/[^"]+\.ipa)"', html)
+          if not m:
+              raise RuntimeError(f"Could not locate .ipa asset for Geode tag '{tag}'")
+          ipa_url = "https://github.com" + m.group(1)
+          print(f"Downloading {ipa_url}")
+          urllib.request.urlretrieve(ipa_url, "build/official.ipa")
+          with open("build/geode_tag.txt", "w", encoding="utf-8") as f:
+              f.write(tag)
+
+          jit_url = "https://raw.githubusercontent.com/geode-sdk/ios-launcher/main/TuliphookJIT.js"
+          print(f"Downloading {jit_url}")
+          urllib.request.urlretrieve(jit_url, "dist/TuliphookJIT.js")
+          PY
+
+      - name: Install Theos & iOS Toolchain
+        run: |
+          export THEOS=$(mktemp -d "${RUNNER_TEMP}/theos.XXXXX")
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          ARCH=$(uname -m)
+
+          git clone --recursive --depth=1 https://github.com/theos/theos.git "$THEOS"
+          curl -sL "https://github.com/L1ghtmann/llvm-project/releases/latest/download/iOSToolchain-${ARCH}.tar.xz" | tar -xJ -C "$THEOS/toolchain/"
+
+          if [[ ! -x "$THEOS/toolchain/linux/iphone/bin/clang" ]]; then
+            echo "Toolchain installation failed"
+            exit 1
+          fi
+
+          "$THEOS/bin/install-sdk" iPhoneOS16.5
+
+      - name: Build CAHighFPS & Geode120HzFix dylibs
+        env:
+          TRIPLE_BUF: ${{ inputs.triple_buffering == false && '0' || '1' }}
+        run: |
+          make -C tweaks/CAHighFPS FINALPACKAGE=1 TRIPLE_BUFFER="$TRIPLE_BUF"
+          make -C tweaks/Geode120HzFix FINALPACKAGE=1
+
+          CAHIGH_DYLIB=$(find tweaks/CAHighFPS/.theos -name "CAHighFPS.dylib" -type f | head -n 1)
+          FIX_DYLIB=$(find tweaks/Geode120HzFix/.theos -name "Geode120HzFix.dylib" -type f | head -n 1)
+
+          if [[ -z "$CAHIGH_DYLIB" || -z "$FIX_DYLIB" ]]; then
+            echo "Compiled dylib missing: CAHIGH_DYLIB=$CAHIGH_DYLIB FIX_DYLIB=$FIX_DYLIB"
+            exit 1
+          fi
+
+          echo "CAHIGH_DYLIB=$CAHIGH_DYLIB" >> "$GITHUB_ENV"
+          echo "FIX_DYLIB=$FIX_DYLIB" >> "$GITHUB_ENV"
+
+      - name: Patch official Geode IPA for 120Hz & LiveContainer
+        run: |
+          LDID_BIN=""
+          for candidate in \
+            "$THEOS/toolchain/linux/iphone/bin/ldid" \
+            "$THEOS/bin/ldid" \
+            "$(command -v ldid || true)"; do
+            if [[ -n "$candidate" && -x "$candidate" ]]; then
+              LDID_BIN="$candidate"
+              break
+            fi
+          done
+
+          echo "Using ldid: ${LDID_BIN:-none}"
+          python3 scripts/patch_ipa.py \
+            --input build/official.ipa \
+            --output dist/Geode-120Hz-iOS27-LiveContainer.ipa \
+            --cahighfps "$CAHIGH_DYLIB" \
+            --fix-dylib "$FIX_DYLIB" \
+            --ldid "$LDID_BIN"
+
+      - name: Verify patched IPA
+        run: |
+          python3 scripts/verify_ipa.py dist/Geode-120Hz-iOS27-LiveContainer.ipa
+
+      - name: Upload GitHub Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Geode-120Hz-iOS27-LiveContainer
+          path: |
+            dist/Geode-120Hz-iOS27-LiveContainer.ipa
+            dist/TuliphookJIT.js
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || inputs.create_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          GEODE_TAG=$(cat build/geode_tag.txt)
+          NOTES="Patched Geode iOS Launcher (${GEODE_TAG}) with 120Hz ProMotion + ANGLEGLKit + LiveContainer + iOS 27 Beta 2 fixes. Commit: ${GITHUB_SHA}."
+          if gh release view latest-120hz >/dev/null 2>&1; then
+            gh release upload latest-120hz \
+              dist/Geode-120Hz-iOS27-LiveContainer.ipa \
+              dist/TuliphookJIT.js \
+              --clobber
+            gh release edit latest-120hz --notes "$NOTES"
+          else
+            gh release create latest-120hz \
+              dist/Geode-120Hz-iOS27-LiveContainer.ipa \
+              dist/TuliphookJIT.js \
+              --title "Geode 120Hz iOS 27 + LiveContainer" \
+              --notes "$NOTES"
+          fi
