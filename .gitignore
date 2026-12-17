@@ -1,0 +1,11 @@
+# Build outputs
+build/
+dist/
+packages/
+*.ipa
+*.tipa
+.theos/
+__pycache__/
+*.pyc
+.DS_Store
+tmp/
